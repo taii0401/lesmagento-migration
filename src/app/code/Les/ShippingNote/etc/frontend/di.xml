@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="urn:magento:framework:ObjectManager/etc/config.xsd">
+
+    <!-- 配送資訊 -->
+    <type name="Les\ShippingNote\Block\Delivery\Summary">
+        <plugin
+            name="les_shipping_note_append_policy_reminder"
+            type="Les\ShippingNote\Plugin\Delivery\AppendPolicyReminder"
+            sortOrder="10"/>
+    </type>
+
+    <!-- 登入資訊 -->
+    <type name="Magento\Customer\Controller\Account\Index">
+        <plugin
+            name="les_shipping_note_account_title"
+            type="Les\ShippingNote\Plugin\Customer\AccountTitle"
+            sortOrder="20"
+            disabled="false"/>
+    </type>
+
+</config>

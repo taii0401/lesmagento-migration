@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="urn:magento:framework:View/Layout/etc/page_configuration.xsd"
+      layout="1column">
+    <body>
+        <referenceContainer name="content">
+            <!-- 保留原本的 Summary Block -->
+            <block class="Les\ShippingNote\Block\Delivery\Summary"
+                   name="les.delivery.summary"
+                   template="Les_ShippingNote::delivery/info.phtml">
+
+                <!-- 原本的 CMS 公告繼續保留 -->
+                <block class="Magento\Cms\Block\BlockByIdentifier"
+                       name="les.delivery.notice"
+                       as="delivery_notice">
+                    <arguments>
+                        <argument name="identifier" xsi:type="string">les_delivery_notice</argument>
+                    </arguments>
+                </block>
+            </block>
+
+             <!-- ORM 公告列表 -->
+            <block
+                class="Les\ShippingNote\Block\Delivery\Notes"
+                name="les.delivery.notes"
+                template="Les_ShippingNote::delivery/notes.phtml"
+                after="les.delivery.summary"/>
+                
+        </referenceContainer>
+    </body>
+</page>
