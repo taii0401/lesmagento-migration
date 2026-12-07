@@ -40,6 +40,14 @@ class MigrationLogger
         $this->write('INSERT', $type, $identifier, $message);
     }
 
+    public function update(
+        string $type,
+        string $identifier,
+        string $message
+    ): void {
+        $this->write('UPDATE', $type, $identifier, $message);
+    }
+
     public function error(
         string $type,
         string $identifier,

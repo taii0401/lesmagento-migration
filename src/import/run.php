@@ -40,6 +40,8 @@ require_once __DIR__ . '/MigrationPrinter.php';
 require_once __DIR__ . '/MigrationLogger.php';
 
 require_once __DIR__ . '/Processors/StoreViewProcessor.php';
+require_once __DIR__ . '/Processors/AttributeProcessor.php';
+require_once __DIR__ . '/Processors/CategoryProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
 
 
@@ -73,7 +75,7 @@ try {
     // 4-3. 初始化 Processors
     // --------------------------------------
 
-    // StoreViewProcessor 使用 Magento DI
+    // StoreViewProcessor 商店群組
     $storeViewProcessor = $objectManager->create(
         StoreViewProcessor::class
     );
@@ -87,9 +89,29 @@ try {
     $storeViewProcessor->setDryRun($dryRun);
 
     echo 'Execution Mode: '
-    . ($dryRun ? 'DRY RUN (Read Only)' : 'APPLY (Write Database)')
-    . PHP_EOL;
-    
+        . ($dryRun ? 'DRY RUN (Read Only)' : 'APPLY (Write Database)')
+        . PHP_EOL;
+
+
+    // AttributeProcessor 商品屬性
+    $attributeProcessor = $objectManager->create(
+        AttributeProcessor::class
+    );
+
+    $attributeProcessor->setConfig($config);
+    $attributeProcessor->setPrinter($printer);
+    $attributeProcessor->setDryRun($dryRun);
+
+
+    // CategoryProcessor 商品分類
+    $categoryProcessor = $objectManager->create(
+        CategoryProcessor::class
+    );
+
+    $categoryProcessor->setConfig($config);
+    $categoryProcessor->setPrinter($printer);
+    $categoryProcessor->setDryRun($dryRun);
+
 
     // ProductProcessor 暫時維持原本方式
     $productProcessor = new ProductProcessor();
@@ -101,6 +123,8 @@ try {
     $migration = new MagentoMigration(
         $api,
         $storeViewProcessor,
+        $attributeProcessor,
+        $categoryProcessor,
         $productProcessor
     );
 
@@ -114,11 +138,22 @@ try {
         static fn(string $arg): bool => !str_starts_with($arg, '--')
     ));
 
-    $type = $positionalArgs[0] ?? null;
+    $allowedOptions = ['--dry-run'];
+    foreach (array_slice($argv, 1) as $arg) {
+        if (str_starts_with($arg, '--') && !in_array($arg, $allowedOptions, true)) {
+            throw new InvalidArgumentException("Unknown option: {$arg}");
+        }
+    }
+
+    if (count($positionalArgs) !== 1) {
+        throw new InvalidArgumentException('Exactly one migration task is required');
+    }
+
+    $type = $positionalArgs[0];
 
     if ($type === null) {
         throw new InvalidArgumentException(
-            'Please specify: store_views, products or all'
+            'Please specify: store_views, catalog_structure, categories, products or all'
         );
     }
 
@@ -128,6 +163,8 @@ try {
 
     $tasks = [
         'store_views' => 'importStoreViews',
+        'catalog_structure' => 'importCatalogStructure',
+        'categories'        => 'importCategories',
         'products'    => 'importProducts',
     ];
 

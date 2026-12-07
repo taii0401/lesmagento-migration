@@ -19,6 +19,7 @@ use Magento\Catalog\Model\ResourceModel\Category\CollectionFactory as CategoryCo
 
 require_once dirname(__DIR__) . '/MigrationLogger.php';
 require_once dirname(__DIR__) . '/MigrationConfig.php';
+require_once dirname(__DIR__) . '/MigrationMapStore.php';
 
 class StoreViewProcessor
 {
@@ -30,6 +31,12 @@ class StoreViewProcessor
 
     /** @var array<int,int|null> 舊 Root Category ID => 新 Root Category ID（dry run 尚未建立時為 null） */
     private array $rootCategoryMap = [];
+
+    /**
+     * @var array<int,int> 依 Store Group 結構決定的 舊 Root Category ID => 新 Root Category ID
+     * 寫入 mappings/categories.json，CategoryProcessor 以此辨識根分類
+     */
+    private array $groupRootMap = [];
 
     public function __construct(
         private ResourceConnection $resource,
@@ -101,6 +108,8 @@ class StoreViewProcessor
                 $websiteMap,
                 $groupMap
             );
+
+            $this->saveRootCategoryMapping();
 
             echo "\nstore_configs fetched: "
                 . count($data['store_configs'] ?? [])
@@ -276,6 +285,7 @@ class StoreViewProcessor
                     throw new RuntimeException("StoreGroup {$code}: website mismatch");
                 }
                 $map[$oldId] = (int) $existing['group_id'];
+                $this->addGroupRoot($code, (int) ($group['root_category_id'] ?? 0), (int) $existing['root_category_id']);
                 $this->reportSkip('StoreGroup', $code);
                 continue;
             }
@@ -302,6 +312,7 @@ class StoreViewProcessor
                 throw new RuntimeException("StoreGroup {$code} was not assigned an ID");
             }
             $map[$oldId] = $newId;
+            $this->addGroupRoot($code, (int) ($group['root_category_id'] ?? 0), (int) $rootId);
 
             $website = $this->websiteFactory->create();
             $this->websiteResource->load($website, $websiteId);
@@ -373,6 +384,57 @@ class StoreViewProcessor
                 $this->groupResource->save($group);
             }
             $this->reportInsert('StoreView', $code, $newId);
+        }
+    }
+
+    /** 記錄 Store Group 的 舊根分類 => 新根分類；同一個舊根分類對應到不同新根分類時中止 */
+    private function addGroupRoot(string $groupCode, int $oldRootId, int $newRootId): void
+    {
+        if ($oldRootId <= 0 || $newRootId <= 0) {
+            return;
+        }
+        if (isset($this->groupRootMap[$oldRootId]) && $this->groupRootMap[$oldRootId] !== $newRootId) {
+            throw new RuntimeException(
+                "Root category {$oldRootId} maps to both {$this->groupRootMap[$oldRootId]} and {$newRootId} "
+                . "(store group {$groupCode})"
+            );
+        }
+        $this->groupRootMap[$oldRootId] = $newRootId;
+    }
+
+    /**
+     * 根分類對應寫入 mappings/categories.json（供 CategoryProcessor 使用）
+     * 已有不同的對應時中止，不覆蓋
+     */
+    private function saveRootCategoryMapping(): void
+    {
+        if ($this->groupRootMap === []) {
+            return;
+        }
+
+        $mapStore = new MigrationMapStore();
+        $categoryMap = $mapStore->load('categories');
+        $changed = false;
+
+        foreach ($this->groupRootMap as $oldRootId => $newRootId) {
+            $current = isset($categoryMap[$oldRootId]) ? (int) $categoryMap[$oldRootId] : null;
+            if ($current === $newRootId) {
+                continue;
+            }
+            if ($current !== null) {
+                throw new RuntimeException(
+                    "mappings/categories.json: root category {$oldRootId} is mapped to {$current}, "
+                    . "but store groups use {$newRootId}"
+                );
+            }
+            echo '[' . ($this->dryRun ? 'WOULD MAP' : 'MAP') . "] RootCategory: {$oldRootId} => {$newRootId}\n";
+            $categoryMap[$oldRootId] = $newRootId;
+            $changed = true;
+        }
+
+        if ($changed && !$this->dryRun) {
+            $mapStore->save('categories', $categoryMap);
+            echo 'Root category mapping saved: ' . $mapStore->path('categories') . PHP_EOL;
         }
     }
 
