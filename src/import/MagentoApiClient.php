@@ -92,6 +92,13 @@ class MagentoApiClient
             throw new RuntimeException("cURL Error: {$error}");
         }
 
+        // 舊站防火牆擋下或限流時會回 2xx 空內容（例如 202），不是 JSON
+        if (trim($response) === '') {
+            throw new RuntimeException(
+                "Magento API HTTP {$httpCode}: empty response (possibly blocked or rate-limited by the old site)"
+            );
+        }
+
         if ($httpCode < 200 || $httpCode >= 300) {
             throw new RuntimeException(
                 "Magento API HTTP {$httpCode}: " .

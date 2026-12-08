@@ -3,11 +3,27 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/MagentoApiClient.php';
+require_once __DIR__ . '/MigrationMapStore.php';
 require_once __DIR__ . '/Processors/StoreViewProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
 
 class MagentoMigration
 {
+    /** @var array<string,array>|null 舊站分類屬性定義（建立缺少的分類時使用） */
+    private ?array $categoryAttributeDefinitions = null;
+
+    /** @var array<int,bool> 已嘗試建立的舊分類 ID，避免每頁重複處理 */
+    private array $attemptedCategories = [];
+
+    /** 建立缺少的分類時失敗的次數 */
+    private int $categoryErrors = 0;
+
+    /** 商品匯入範圍：略過前 N 筆（依舊站 entity_id 排序） */
+    private int $productOffset = 0;
+
+    /** 商品匯入範圍：最多處理幾筆，null = 全部 */
+    private ?int $productLimit = null;
+
     public function __construct(
         private MagentoApiClient $api,
         private StoreViewProcessor $storeViewProcessor, // 商店群組
@@ -15,6 +31,19 @@ class MagentoMigration
         private CategoryProcessor $categoryProcessor,  // 商品分類
         private ProductProcessor $productProcessor
     ) {
+    }
+
+    /**
+     * 設定商品匯入範圍，例如 offset 0 + limit 100 = 第 1～100 筆，下一次 offset 100 從第 101 筆開始
+     */
+    public function setProductRange(int $offset, ?int $limit): void
+    {
+        if ($offset < 0 || ($limit !== null && $limit <= 0)) {
+            throw new InvalidArgumentException('--offset must be >= 0 and --limit must be > 0');
+        }
+
+        $this->productOffset = $offset;
+        $this->productLimit = $limit;
     }
 
     // 商店群組
@@ -224,16 +253,237 @@ class MagentoMigration
         );
     }
 
+    // 商品資料
     public function importProducts(): void
     {
-        $endpoint = '/rest/V1/products?' . http_build_query([
-            'searchCriteria[pageSize]' => 10,
-            'searchCriteria[currentPage]' => 1,
-        ]);
+        // 舊站屬性集與網站：用名稱 / 代碼對應到新站 ID
+        $sets = $this->fetchAllPages(
+            '/rest/V1/products/attribute-sets/sets/list',
+            'attribute_sets',
+            'attribute_set_id'
+        );
 
-        $data = $this->api->get($endpoint);
+        echo "Fetching websites...\n";
+        $websites = $this->api->get('/rest/V1/store/websites');
 
-        $this->productProcessor->process($data);
+        $this->productProcessor->setSourceCatalog($sets, $websites);
+
+        $pageSize = 100;
+        $offset = $this->productOffset;
+        $limit = $this->productLimit;
+
+        // 從 offset 所在的頁開始抓，該頁前面多出的商品略過
+        $currentPage = intdiv($offset, $pageSize) + 1;
+        $skipInPage = $offset % $pageSize;
+        $expectedTotal = null;
+        $processed = ($currentPage - 1) * $pageSize; // 已抓到第幾筆（含略過的）
+        $handled = 0;                                 // 本次實際處理的筆數
+        $seenSkus = [];
+
+        echo 'Product range: from #' . ($offset + 1)
+            . ($limit !== null ? ", limit {$limit}" : ', to the end')
+            . PHP_EOL;
+
+        do {
+            echo "Fetching products page {$currentPage}...\n";
+
+            $query = http_build_query(
+                [
+                    'searchCriteria' => [
+                        'pageSize' => $pageSize,
+                        'currentPage' => $currentPage,
+                        'sortOrders' => [ 
+                            [
+                                // 使用 entity_id ASC 排序，以降低分頁不穩定問題
+                                'field' => 'entity_id', 
+                                'direction' => 'ASC',
+                            ],
+                        ],
+                    ],
+                ],
+                '',
+                '&',
+                PHP_QUERY_RFC3986
+            );
+
+            $response = $this->api->get(
+                '/rest/V1/products?' . $query
+            );
+
+            if (
+                !isset($response['items']) ||
+                !is_array($response['items']) ||
+                !isset($response['total_count'])
+            ) {
+                throw new RuntimeException(
+                    "Invalid products API response at page {$currentPage}"
+                );
+            }
+
+            $items = $response['items'];
+            $total = (int) $response['total_count'];
+
+            if ($expectedTotal === null) {
+                $expectedTotal = $total;
+                echo "Total source products: {$total}\n";
+            } elseif ($total !== $expectedTotal) {
+                throw new RuntimeException(
+                    'Product total_count changed during migration: '
+                    . "{$expectedTotal} => {$total}"
+                );
+            }
+
+            if ($items === [] && $processed < $expectedTotal) {
+                throw new RuntimeException(
+                    "Products page {$currentPage} is unexpectedly empty"
+                );
+            }
+
+            $fetchedCount = count($items);
+
+            // 只處理範圍內的商品
+            if ($skipInPage > 0) {
+                $items = array_slice($items, $skipInPage);
+                $skipInPage = 0;
+            }
+            if ($limit !== null) {
+                $items = array_slice($items, 0, $limit - $handled);
+            }
+
+            // 檢查 SKU 及跨頁重複
+            foreach ($items as $item) {
+                $sku = (string) ($item['sku'] ?? '');
+
+                if ($sku === '') {
+                    throw new RuntimeException(
+                        "Product without SKU at page {$currentPage}"
+                    );
+                }
+
+                if (isset($seenSkus[$sku])) {
+                    throw new RuntimeException(
+                        "Duplicate source SKU: {$sku}"
+                    );
+                }
+
+                $seenSkus[$sku] = true;
+            }
+
+            // 商品使用、但還沒有對應的分類：先建立，商品才能指定分類
+            $this->createMissingCategories($items);
+
+            $this->productProcessor->process([
+                'items' => $items,
+                'total_count' => $total,
+            ]);
+
+            $handled += count($items);
+            $processed += $fetchedCount;
+
+            if ($processed > $expectedTotal) {
+                throw new RuntimeException(
+                    "Products fetched exceed total_count: {$processed}"
+                );
+            }
+
+            echo 'Processed #' . ($offset + 1) . '-#' . ($offset + $handled)
+                . " / {$expectedTotal}\n";
+
+            $currentPage++;
+
+        } while ($processed < $expectedTotal && ($limit === null || $handled < $limit));
+
+        echo "Products fetch completed: {$handled}\n";
+
+        if ($offset + $handled < (int) $expectedTotal) {
+            echo 'Next run: --offset=' . ($offset + $handled) . PHP_EOL;
+        }
+
+        // 單筆失敗不中斷整批，全部跑完後再回報
+        $errors = $this->productProcessor->getErrorCount();
+        if ($errors > 0 || $this->categoryErrors > 0) {
+            throw new RuntimeException(
+                "{$errors} products failed to import, "
+                . "{$this->categoryErrors} missing-category batches failed; "
+                . 'see [ERROR] lines above or logs/'
+            );
+        }
+    }
+
+    /**
+     * 本頁商品的 category_links 中，mappings/categories.json 沒有對應的分類：
+     * 從舊站逐筆取得（含尚未對應的上層分類），交給 CategoryProcessor 建立並寫入 Mapping。
+     * 建立失敗不中斷商品匯入，該分類會列在商品的 [DEFERRED]。
+     */
+    private function createMissingCategories(array $items): void
+    {
+        $map = (new MigrationMapStore())->load('categories');
+
+        $missing = [];
+        foreach ($items as $item) {
+            $links = $item['extension_attributes']['category_links'] ?? [];
+            if (!is_array($links)) {
+                continue;
+            }
+            foreach ($links as $link) {
+                $id = (int) ($link['category_id'] ?? 0);
+                if ($id > 1 && !isset($map[$id]) && !isset($this->attemptedCategories[$id])) {
+                    $missing[$id] = true;
+                }
+            }
+        }
+
+        if ($missing === []) {
+            return;
+        }
+
+        echo 'Missing category mappings: ' . implode(', ', array_keys($missing)) . PHP_EOL;
+
+        try {
+            $categories = [];
+            $queue = array_keys($missing);
+
+            while ($queue !== []) {
+                $id = array_shift($queue);
+                if (isset($categories[$id])) {
+                    continue;
+                }
+                $this->attemptedCategories[$id] = true;
+
+                echo "Fetching category {$id}...\n";
+                $detail = $this->api->get("/rest/V1/categories/{$id}");
+                if (!array_key_exists('is_active', $detail)) {
+                    throw new RuntimeException("Category {$id}: is_active missing from API detail");
+                }
+                $categories[$id] = $detail;
+
+                // 上層也沒有對應時一併建立（dry run 時上層不會寫入 Mapping，所以每次都要帶上）
+                $parentId = (int) ($detail['parent_id'] ?? 0);
+                if ($parentId > 1 && !isset($map[$parentId]) && !isset($categories[$parentId])) {
+                    $queue[] = $parentId;
+                }
+            }
+
+            if ($this->categoryAttributeDefinitions === null) {
+                $this->categoryAttributeDefinitions = array_column(
+                    $this->fetchAllPages(
+                        '/rest/V1/categories/attributes',
+                        'category_attributes',
+                        'attribute_code'
+                    ),
+                    null,
+                    'attribute_code'
+                );
+            }
+
+            $this->categoryProcessor->process(
+                array_values($categories),
+                $this->categoryAttributeDefinitions
+            );
+        } catch (Throwable $e) {
+            $this->categoryErrors++;
+            echo "[ERROR] Create missing categories: {$e->getMessage()}\n";
+        }
     }
 
     /**

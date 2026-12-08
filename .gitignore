@@ -11,6 +11,7 @@
 
 # Dependencies
 /src/vendor/
+/src/import/logs/
 
 # Generated files / cache
 /src/generated/*

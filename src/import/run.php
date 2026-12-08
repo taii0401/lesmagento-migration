@@ -75,46 +75,25 @@ try {
     // 4-3. 初始化 Processors
     // --------------------------------------
 
-    // StoreViewProcessor 商店群組
-    $storeViewProcessor = $objectManager->create(
-        StoreViewProcessor::class
-    );
-
-    // 注入共用 Config、Printer
-    $storeViewProcessor->setConfig($config);
-    $storeViewProcessor->setPrinter($printer);
-
-    // 預設正式執行，指定 --dry-run 才只檢查
     $dryRun = in_array('--dry-run', $argv, true);
-    $storeViewProcessor->setDryRun($dryRun);
-
     echo 'Execution Mode: '
         . ($dryRun ? 'DRY RUN (Read Only)' : 'APPLY (Write Database)')
         . PHP_EOL;
 
+    // 建立 Processor，並注入共用 Config、Printer、DryRun
+    $createProcessor = static function (string $class) use ($objectManager, $config, $printer, $dryRun) {
+        $processor = $objectManager->create($class);
+        $processor->setConfig($config);
+        $processor->setPrinter($printer);
+        $processor->setDryRun($dryRun);
 
-    // AttributeProcessor 商品屬性
-    $attributeProcessor = $objectManager->create(
-        AttributeProcessor::class
-    );
+        return $processor;
+    };
 
-    $attributeProcessor->setConfig($config);
-    $attributeProcessor->setPrinter($printer);
-    $attributeProcessor->setDryRun($dryRun);
-
-
-    // CategoryProcessor 商品分類
-    $categoryProcessor = $objectManager->create(
-        CategoryProcessor::class
-    );
-
-    $categoryProcessor->setConfig($config);
-    $categoryProcessor->setPrinter($printer);
-    $categoryProcessor->setDryRun($dryRun);
-
-
-    // ProductProcessor 暫時維持原本方式
-    $productProcessor = new ProductProcessor();
+    $storeViewProcessor = $createProcessor(StoreViewProcessor::class); // 商店群組
+    $attributeProcessor = $createProcessor(AttributeProcessor::class); // 商品屬性
+    $categoryProcessor  = $createProcessor(CategoryProcessor::class);  // 商品分類
+    $productProcessor   = $createProcessor(ProductProcessor::class);   // 商品資料
 
     // --------------------------------------
     // 4-4. 初始化 Migration
@@ -138,11 +117,22 @@ try {
         static fn(string $arg): bool => !str_starts_with($arg, '--')
     ));
 
-    $allowedOptions = ['--dry-run'];
+    // --offset=N 略過前 N 筆、--limit=N 最多處理 N 筆（僅 products）
+    $offset = 0;
+    $limit = null;
     foreach (array_slice($argv, 1) as $arg) {
-        if (str_starts_with($arg, '--') && !in_array($arg, $allowedOptions, true)) {
-            throw new InvalidArgumentException("Unknown option: {$arg}");
+        if (!str_starts_with($arg, '--') || $arg === '--dry-run') {
+            continue;
         }
+        if (preg_match('/^--(offset|limit)=(\d+)$/D', $arg, $m)) {
+            if ($m[1] === 'offset') {
+                $offset = (int) $m[2];
+            } else {
+                $limit = (int) $m[2];
+            }
+            continue;
+        }
+        throw new InvalidArgumentException("Unknown option: {$arg}");
     }
 
     if (count($positionalArgs) !== 1) {
@@ -188,6 +178,13 @@ try {
     $selectedTasks = $type === 'all'
         ? $tasks
         : [$type => $tasks[$type]];
+
+    if ($offset > 0 || $limit !== null) {
+        if ($type !== 'products') {
+            throw new InvalidArgumentException('--offset / --limit can only be used with products');
+        }
+        $migration->setProductRange($offset, $limit);
+    }
 
     // --------------------------------------
     // 4-9. 執行 Migration
