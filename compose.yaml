@@ -58,6 +58,9 @@ services:
       start_period: 30s
     command:
       - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=1G
+      - --tmp-table-size=64M
+      - --max-heap-table-size=64M
 
   redis:
     image: redis:7.0.15
