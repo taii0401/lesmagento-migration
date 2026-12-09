@@ -6,6 +6,8 @@ require_once __DIR__ . '/MagentoApiClient.php';
 require_once __DIR__ . '/MigrationMapStore.php';
 require_once __DIR__ . '/Processors/StoreViewProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
+require_once __DIR__ . '/Processors/ProductRelationProcessor.php';
+require_once __DIR__ . '/Processors/ProductTagProcessor.php';
 
 class MagentoMigration
 {
@@ -29,7 +31,9 @@ class MagentoMigration
         private StoreViewProcessor $storeViewProcessor, // 商店群組
         private AttributeProcessor $attributeProcessor, // 商品屬性
         private CategoryProcessor $categoryProcessor,  // 商品分類
-        private ProductProcessor $productProcessor
+        private ProductProcessor $productProcessor,
+        private ProductRelationProcessor $productRelationProcessor, // 商品關聯
+        private ProductTagProcessor $productTagProcessor // Product Tag
     ) {
     }
 
@@ -407,6 +411,34 @@ class MagentoMigration
                 . "{$this->categoryErrors} missing-category batches failed; "
                 . 'see [ERROR] lines above or logs/'
             );
+        }
+    }
+
+    /**
+     * 商品關聯（configurable 父子、bundle 選項）：只讀 mappings/，不打舊站 API。
+     * 必須在全部商品匯入後執行；--offset / --limit 指的是父商品筆數。
+     */
+    public function importProductRelations(): void
+    {
+        $this->productRelationProcessor->process($this->productOffset, $this->productLimit);
+
+        $errors = $this->productRelationProcessor->getErrorCount();
+        if ($errors > 0) {
+            throw new RuntimeException("{$errors} product relations failed; see [ERROR] lines above or logs/");
+        }
+    }
+
+    /**
+     * Product Tag：mappings/product_tags.json 比對新站選項後寫入，不打舊站 API。
+     * --offset / --limit 指的是商品筆數（依 SKU 排序）。
+     */
+    public function importProductTags(): void
+    {
+        $this->productTagProcessor->process($this->productOffset, $this->productLimit);
+
+        $errors = $this->productTagProcessor->getErrorCount();
+        if ($errors > 0) {
+            throw new RuntimeException("{$errors} product tags failed; see [ERROR] lines above or logs/");
         }
     }
 

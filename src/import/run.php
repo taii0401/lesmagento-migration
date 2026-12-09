@@ -43,6 +43,8 @@ require_once __DIR__ . '/Processors/StoreViewProcessor.php';
 require_once __DIR__ . '/Processors/AttributeProcessor.php';
 require_once __DIR__ . '/Processors/CategoryProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
+require_once __DIR__ . '/Processors/ProductRelationProcessor.php';
+require_once __DIR__ . '/Processors/ProductTagProcessor.php';
 
 
 // ==========================================
@@ -94,6 +96,8 @@ try {
     $attributeProcessor = $createProcessor(AttributeProcessor::class); // 商品屬性
     $categoryProcessor  = $createProcessor(CategoryProcessor::class);  // 商品分類
     $productProcessor   = $createProcessor(ProductProcessor::class);   // 商品資料
+    $productRelationProcessor = $createProcessor(ProductRelationProcessor::class); // 商品關聯
+    $productTagProcessor = $createProcessor(ProductTagProcessor::class); // Product Tag
 
     // --------------------------------------
     // 4-4. 初始化 Migration
@@ -104,7 +108,9 @@ try {
         $storeViewProcessor,
         $attributeProcessor,
         $categoryProcessor,
-        $productProcessor
+        $productProcessor,
+        $productRelationProcessor,
+        $productTagProcessor
     );
 
     // --------------------------------------
@@ -117,7 +123,7 @@ try {
         static fn(string $arg): bool => !str_starts_with($arg, '--')
     ));
 
-    // --offset=N 略過前 N 筆、--limit=N 最多處理 N 筆（僅 products）
+    // --offset=N 略過前 N 筆、--limit=N 最多處理 N 筆（僅 products、product-relations、product-tags）
     $offset = 0;
     $limit = null;
     foreach (array_slice($argv, 1) as $arg) {
@@ -143,7 +149,7 @@ try {
 
     if ($type === null) {
         throw new InvalidArgumentException(
-            'Please specify: store_views, catalog_structure, categories, products or all'
+            'Please specify: store_views, catalog_structure, categories, products, product-relations, product-tags or all'
         );
     }
 
@@ -156,6 +162,8 @@ try {
         'catalog_structure' => 'importCatalogStructure',
         'categories'        => 'importCategories',
         'products'    => 'importProducts',
+        'product-relations' => 'importProductRelations', // 需在 products 全部匯入後執行
+        'product-tags' => 'importProductTags', // 需在 products 全部匯入後執行
     ];
 
     // --------------------------------------
@@ -180,8 +188,8 @@ try {
         : [$type => $tasks[$type]];
 
     if ($offset > 0 || $limit !== null) {
-        if ($type !== 'products') {
-            throw new InvalidArgumentException('--offset / --limit can only be used with products');
+        if (!in_array($type, ['products', 'product-relations', 'product-tags'], true)) {
+            throw new InvalidArgumentException('--offset / --limit can only be used with products, product-relations or product-tags');
         }
         $migration->setProductRange($offset, $limit);
     }
