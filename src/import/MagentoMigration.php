@@ -8,6 +8,7 @@ require_once __DIR__ . '/Processors/StoreViewProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
 require_once __DIR__ . '/Processors/ProductRelationProcessor.php';
 require_once __DIR__ . '/Processors/ProductTagProcessor.php';
+require_once __DIR__ . '/Processors/InventoryProcessor.php';
 
 class MagentoMigration
 {
@@ -26,6 +27,9 @@ class MagentoMigration
     /** 商品匯入範圍：最多處理幾筆，null = 全部 */
     private ?int $productLimit = null;
 
+    /** 庫存：使用上次抓取存檔的舊站資料（mappings/inventory_*.json），不再打舊站 API */
+    private bool $useCachedInventory = false;
+
     public function __construct(
         private MagentoApiClient $api,
         private StoreViewProcessor $storeViewProcessor, // 商店群組
@@ -33,7 +37,8 @@ class MagentoMigration
         private CategoryProcessor $categoryProcessor,  // 商品分類
         private ProductProcessor $productProcessor,
         private ProductRelationProcessor $productRelationProcessor, // 商品關聯
-        private ProductTagProcessor $productTagProcessor // Product Tag
+        private ProductTagProcessor $productTagProcessor, // Product Tag
+        private InventoryProcessor $inventoryProcessor // 庫存
     ) {
     }
 
@@ -48,6 +53,11 @@ class MagentoMigration
 
         $this->productOffset = $offset;
         $this->productLimit = $limit;
+    }
+
+    public function setUseCachedInventory(bool $useCached): void
+    {
+        $this->useCachedInventory = $useCached;
     }
 
     // 商店群組
@@ -440,6 +450,129 @@ class MagentoMigration
         if ($errors > 0) {
             throw new RuntimeException("{$errors} product tags failed; see [ERROR] lines above or logs/");
         }
+    }
+
+    /**
+     * 庫存（MSI）：倉庫來源、Stock、各倉庫數量、商品庫存設定。
+     * 舊站資料抓完先存到 mappings/inventory_*.json；加 --cached 時直接用存檔，不打舊站 API。
+     */
+    public function importInventory(): void
+    {
+        $store = new MigrationMapStore();
+
+        if ($this->useCachedInventory) {
+            $data = [];
+            foreach (['inventory_structure', 'inventory_source_items', 'inventory_stock_items'] as $name) {
+                $data[$name] = $store->load($name);
+                if ($data[$name] === []) {
+                    throw new RuntimeException("mappings/{$name}.json is empty; run without --cached first");
+                }
+            }
+            $structure = $data['inventory_structure'];
+            $sourceItems = $data['inventory_source_items'];
+            $stockItems = $data['inventory_stock_items'];
+            echo 'Using cached inventory data (' . count($sourceItems) . ' source items, '
+                . count($stockItems) . ' stock items)' . PHP_EOL;
+        } else {
+            $structure = [
+                'sources' => $this->fetchAllPages('/rest/V1/inventory/sources', 'inventory_sources', 'source_code', 50),
+                'stocks' => $this->fetchAllPages('/rest/V1/inventory/stocks', 'inventory_stocks', 'stock_id', 50),
+                'links' => $this->fetchPages(
+                    'stock_source_links',
+                    static fn(int $page, int $size): string => '/rest/V1/inventory/stock-source-links?'
+                        . self::query(['searchCriteria' => ['pageSize' => $size, 'currentPage' => $page]]),
+                    static fn(array $item): string => $item['stock_id'] . '|' . $item['source_code'],
+                    50
+                ),
+            ];
+            $store->save('inventory_structure', $structure);
+
+            $sourceItems = $this->fetchPages(
+                'source_items',
+                static fn(int $page, int $size): string => '/rest/V1/inventory/source-items?'
+                    . self::query(['searchCriteria' => ['pageSize' => $size, 'currentPage' => $page]])
+                    . '&fields=' . rawurlencode('items[sku,source_code,quantity,status],total_count'),
+                static fn(array $item): string => $item['source_code'] . '|' . $item['sku']
+            );
+            $store->save('inventory_source_items', $sourceItems);
+
+            $fields = 'product_id,qty,is_in_stock,min_qty,use_config_min_qty,is_qty_decimal,backorders,'
+                . 'use_config_backorders,min_sale_qty,use_config_min_sale_qty,max_sale_qty,use_config_max_sale_qty,'
+                . 'low_stock_date,notify_stock_qty,use_config_notify_stock_qty,manage_stock,use_config_manage_stock,'
+                . 'stock_status_changed_auto,use_config_qty_increments,qty_increments,use_config_enable_qty_inc,'
+                . 'enable_qty_increments,is_decimal_divided';
+            // lowStock = 數量 <= qty 的商品，qty 給極大值即全部商品（含 configurable / bundle 父商品）
+            $stockItems = $this->fetchPages(
+                'stock_items',
+                static fn(int $page, int $size): string => '/rest/V1/stockItems/lowStock/?'
+                    . self::query(['scopeId' => 0, 'qty' => 999999999, 'currentPage' => $page, 'pageSize' => $size])
+                    . '&fields=' . rawurlencode("items[{$fields}],total_count"),
+                static fn(array $item): string => (string) $item['product_id']
+            );
+            $store->save('inventory_stock_items', $stockItems);
+        }
+
+        $this->inventoryProcessor->processStructure($structure['sources'], $structure['stocks'], $structure['links']);
+        $this->inventoryProcessor->processSourceItems($sourceItems);
+        $this->inventoryProcessor->processStockItems($stockItems);
+    }
+
+    private static function query(array $params): string
+    {
+        return http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /**
+     * 分頁抓取，每頁間隔 0.3 秒避免觸發舊站流量限制；檢查總數不變、資料不重複、筆數完整。
+     *
+     * @param callable(int,int):string $url    頁碼、每頁筆數 => endpoint
+     * @param callable(array):string   $keyOf  資料唯一鍵
+     */
+    private function fetchPages(string $label, callable $url, callable $keyOf, int $pageSize = 500): array
+    {
+        $all = [];
+        $seen = [];
+        $total = null;
+        $page = 1;
+
+        do {
+            if ($page > 1) {
+                usleep(300000);
+            }
+            $response = $this->api->get($url($page, $pageSize));
+            if (!isset($response['items'], $response['total_count']) || !is_array($response['items'])) {
+                throw new RuntimeException("{$label}: invalid API response at page {$page}");
+            }
+
+            $pageTotal = (int) $response['total_count'];
+            if ($total === null) {
+                $total = $pageTotal;
+            } elseif ($pageTotal !== $total) {
+                throw new RuntimeException("{$label}: total_count changed during fetch ({$total} => {$pageTotal})");
+            }
+            if ($response['items'] === [] && count($all) < $total) {
+                throw new RuntimeException("{$label}: incomplete pagination (" . count($all) . " / {$total})");
+            }
+
+            foreach ($response['items'] as $item) {
+                $key = $keyOf($item);
+                if (isset($seen[$key])) {
+                    throw new RuntimeException("{$label}: duplicate {$key} at page {$page}");
+                }
+                $seen[$key] = true;
+                $all[] = $item;
+            }
+
+            if ($page % 20 === 0 || count($all) >= $total) {
+                echo "Fetching {$label}: " . count($all) . " / {$total}\n";
+            }
+            if ($page > intdiv($total, $pageSize) + 1) {
+                throw new RuntimeException("{$label}: too many pages");
+            }
+            $page++;
+        } while (count($all) < $total);
+
+        return $all;
     }
 
     /**

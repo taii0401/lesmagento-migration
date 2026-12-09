@@ -45,6 +45,7 @@ require_once __DIR__ . '/Processors/CategoryProcessor.php';
 require_once __DIR__ . '/Processors/ProductProcessor.php';
 require_once __DIR__ . '/Processors/ProductRelationProcessor.php';
 require_once __DIR__ . '/Processors/ProductTagProcessor.php';
+require_once __DIR__ . '/Processors/InventoryProcessor.php';
 
 
 // ==========================================
@@ -98,6 +99,7 @@ try {
     $productProcessor   = $createProcessor(ProductProcessor::class);   // 商品資料
     $productRelationProcessor = $createProcessor(ProductRelationProcessor::class); // 商品關聯
     $productTagProcessor = $createProcessor(ProductTagProcessor::class); // Product Tag
+    $inventoryProcessor = $createProcessor(InventoryProcessor::class); // 庫存
 
     // --------------------------------------
     // 4-4. 初始化 Migration
@@ -110,7 +112,8 @@ try {
         $categoryProcessor,
         $productProcessor,
         $productRelationProcessor,
-        $productTagProcessor
+        $productTagProcessor,
+        $inventoryProcessor
     );
 
     // --------------------------------------
@@ -124,10 +127,16 @@ try {
     ));
 
     // --offset=N 略過前 N 筆、--limit=N 最多處理 N 筆（僅 products、product-relations、product-tags）
+    // --cached：庫存使用上次抓取存檔的舊站資料（僅 inventory）
     $offset = 0;
     $limit = null;
+    $cached = false;
     foreach (array_slice($argv, 1) as $arg) {
         if (!str_starts_with($arg, '--') || $arg === '--dry-run') {
+            continue;
+        }
+        if ($arg === '--cached') {
+            $cached = true;
             continue;
         }
         if (preg_match('/^--(offset|limit)=(\d+)$/D', $arg, $m)) {
@@ -149,7 +158,7 @@ try {
 
     if ($type === null) {
         throw new InvalidArgumentException(
-            'Please specify: store_views, catalog_structure, categories, products, product-relations, product-tags or all'
+            'Please specify: store_views, catalog_structure, categories, products, product-relations, product-tags, inventory or all'
         );
     }
 
@@ -164,6 +173,7 @@ try {
         'products'    => 'importProducts',
         'product-relations' => 'importProductRelations', // 需在 products 全部匯入後執行
         'product-tags' => 'importProductTags', // 需在 products 全部匯入後執行
+        'inventory' => 'importInventory', // 庫存（倉庫、Stock、數量），需在 products 全部匯入後執行
     ];
 
     // --------------------------------------
@@ -192,6 +202,13 @@ try {
             throw new InvalidArgumentException('--offset / --limit can only be used with products, product-relations or product-tags');
         }
         $migration->setProductRange($offset, $limit);
+    }
+
+    if ($cached) {
+        if ($type !== 'inventory') {
+            throw new InvalidArgumentException('--cached can only be used with inventory');
+        }
+        $migration->setUseCachedInventory(true);
     }
 
     // --------------------------------------

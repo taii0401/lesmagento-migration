@@ -12,6 +12,7 @@
 # Dependencies
 /src/vendor/
 /src/import/logs/
+/src/import/mappings/
 
 # Generated files / cache
 /src/generated/*
