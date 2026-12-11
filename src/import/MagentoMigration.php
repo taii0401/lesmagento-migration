@@ -12,6 +12,27 @@ require_once __DIR__ . '/Processors/InventoryProcessor.php';
 
 class MagentoMigration
 {
+    /**
+     * 匯入範圍：只匯入這些舊站分類 ID（含所有子分類）及分類下的商品，例如 [123, 456]
+     * [] = 不限制，全部匯入
+     *
+     * 有指定時：
+     * - categories：只匯入指定分類的整棵子樹，以及往上到根的各層上層分類
+     * - products：只抓直接掛在子樹分類的商品；configurable / bundle 的子商品（通常沒有分類）另外補抓
+     * - 商品掛在範圍外的分類：新站已有對應（分類已全部匯入）就照常指定；沒有對應就略過，不會在新站建立
+     */
+    private const SCOPE_CATEGORY_IDS = [];
+    //private const SCOPE_CATEGORY_IDS = [2]; // 2 => Les Enphants Root Category
+
+    /** 舊站網址過長會回 403（實測 1690 字元可以、2382 字元被擋），整個網址上限 */
+    private const MAX_URL_LENGTH = 1800;
+
+    /** 依 SKU / ID 分批查詢時，每批篩選值的長度上限（其餘參數約 400 字元） */
+    private const MAX_FILTER_VALUE_LENGTH = 1200;
+
+    /** @var array{subtree:int[],allowed:array<int,bool>}|null 匯入範圍的分類 ID（第一次用到時計算） */
+    private ?array $categoryScope = null;
+
     /** @var array<string,array>|null 舊站分類屬性定義（建立缺少的分類時使用） */
     private ?array $categoryAttributeDefinitions = null;
 
@@ -35,9 +56,9 @@ class MagentoMigration
         private StoreViewProcessor $storeViewProcessor, // 商店群組
         private AttributeProcessor $attributeProcessor, // 商品屬性
         private CategoryProcessor $categoryProcessor,  // 商品分類
-        private ProductProcessor $productProcessor,
+        private ProductProcessor $productProcessor, // 商品資料
         private ProductRelationProcessor $productRelationProcessor, // 商品關聯
-        private ProductTagProcessor $productTagProcessor, // Product Tag
+        private ProductTagProcessor $productTagProcessor, // 商品標籤
         private InventoryProcessor $inventoryProcessor // 庫存
     ) {
     }
@@ -199,6 +220,17 @@ class MagentoMigration
             'id'
         );
 
+        // 匯入範圍：只留指定分類的子樹與上層分類
+        if (self::SCOPE_CATEGORY_IDS !== []) {
+            $allowed = $this->resolveCategoryScope($categories)['allowed'];
+            $categories = array_values(array_filter(
+                $categories,
+                static fn(array $category): bool => isset($allowed[(int) $category['id']])
+            ));
+            echo 'Category scope ' . implode(',', self::SCOPE_CATEGORY_IDS)
+                . ': ' . count($categories) . ' categories (subtree + ancestors)' . PHP_EOL;
+        }
+
         // categories/list 沒有 is_active，改從分類樹取得
         echo "Fetching category tree (is_active)...\n";
 
@@ -293,32 +325,52 @@ class MagentoMigration
         $processed = ($currentPage - 1) * $pageSize; // 已抓到第幾筆（含略過的）
         $handled = 0;                                 // 本次實際處理的筆數
         $seenSkus = [];
+        $seenIds = [];   // 舊商品 ID（判斷子商品是否已抓過）
+        $extraSkus = []; // 範圍模式另外補抓的子商品 SKU
 
         echo 'Product range: from #' . ($offset + 1)
             . ($limit !== null ? ", limit {$limit}" : ', to the end')
             . PHP_EOL;
 
+        $searchCriteria = [
+            'pageSize' => $pageSize,
+            'sortOrders' => [
+                [
+                    // 使用 entity_id ASC 排序，以降低分頁不穩定問題
+                    'field' => 'entity_id',
+                    'direction' => 'ASC',
+                ],
+            ],
+        ];
+
+        // 匯入範圍：只抓直接掛在子樹分類的商品（category_id 不會自動包含子分類，所以帶整棵子樹）
+        $scope = self::SCOPE_CATEGORY_IDS !== [] ? $this->getCategoryScope() : null;
+        if ($scope !== null) {
+            $searchCriteria['filterGroups'] = [[
+                'filters' => [[
+                    'field' => 'category_id',
+                    'value' => implode(',', $scope['subtree']),
+                    'conditionType' => 'in',
+                ]],
+            ]];
+            echo 'Category scope ' . implode(',', self::SCOPE_CATEGORY_IDS)
+                . ': ' . count($scope['subtree']) . ' categories in subtree' . PHP_EOL;
+
+            $urlLength = strlen('/rest/V1/products?' . self::query(['searchCriteria' => $searchCriteria + ['currentPage' => 1]]));
+            if ($urlLength > self::MAX_URL_LENGTH) {
+                throw new RuntimeException(
+                    "Category scope too large: products URL {$urlLength} chars > " . self::MAX_URL_LENGTH
+                    . ' (old site returns 403); use smaller categories in SCOPE_CATEGORY_IDS'
+                );
+            }
+        }
+
         do {
             echo "Fetching products page {$currentPage}...\n";
 
-            $query = http_build_query(
-                [
-                    'searchCriteria' => [
-                        'pageSize' => $pageSize,
-                        'currentPage' => $currentPage,
-                        'sortOrders' => [ 
-                            [
-                                // 使用 entity_id ASC 排序，以降低分頁不穩定問題
-                                'field' => 'entity_id', 
-                                'direction' => 'ASC',
-                            ],
-                        ],
-                    ],
-                ],
-                '',
-                '&',
-                PHP_QUERY_RFC3986
-            );
+            $query = self::query([
+                'searchCriteria' => $searchCriteria + ['currentPage' => $currentPage],
+            ]);
 
             $response = $this->api->get(
                 '/rest/V1/products?' . $query
@@ -364,7 +416,10 @@ class MagentoMigration
                 $items = array_slice($items, 0, $limit - $handled);
             }
 
+            $rangeCount = count($items); // 範圍內筆數（--offset / --limit 依此計算）
+
             // 檢查 SKU 及跨頁重複
+            $kept = [];
             foreach ($items as $item) {
                 $sku = (string) ($item['sku'] ?? '');
 
@@ -374,6 +429,11 @@ class MagentoMigration
                     );
                 }
 
+                // 前面已當作子商品補抓並處理過
+                if (isset($extraSkus[$sku])) {
+                    continue;
+                }
+
                 if (isset($seenSkus[$sku])) {
                     throw new RuntimeException(
                         "Duplicate source SKU: {$sku}"
@@ -381,6 +441,33 @@ class MagentoMigration
                 }
 
                 $seenSkus[$sku] = true;
+                $seenIds[(int) ($item['id'] ?? 0)] = true;
+                $kept[] = $item;
+            }
+            $items = $kept;
+
+            // 匯入範圍：補抓子商品、略過範圍外的分類
+            if ($scope !== null) {
+                $children = $this->fetchChildProducts($items, $seenIds, $seenSkus);
+                foreach ($children as $child) {
+                    $seenSkus[(string) $child['sku']] = true;
+                    $seenIds[(int) ($child['id'] ?? 0)] = true;
+                    $extraSkus[(string) $child['sku']] = true;
+                }
+                if ($children !== []) {
+                    echo 'Child products added (outside category scope): ' . count($children) . PHP_EOL;
+                }
+
+                $items = array_merge($items, $children);
+                // 範圍內、或新站已有對應（例如分類已全部匯入）的分類都保留
+                $keepCategories = $scope['allowed'] + (new MigrationMapStore())->load('categories');
+                $ignoredLinks = 0;
+                foreach ($items as $i => $item) {
+                    $items[$i] = $this->removeOutOfScopeCategoryLinks($item, $keepCategories, $ignoredLinks);
+                }
+                if ($ignoredLinks > 0) {
+                    echo "Out-of-scope category links ignored: {$ignoredLinks}\n";
+                }
             }
 
             // 商品使用、但還沒有對應的分類：先建立，商品才能指定分類
@@ -391,7 +478,7 @@ class MagentoMigration
                 'total_count' => $total,
             ]);
 
-            $handled += count($items);
+            $handled += $rangeCount;
             $processed += $fetchedCount;
 
             if ($processed > $expectedTotal) {
@@ -455,6 +542,7 @@ class MagentoMigration
     /**
      * 庫存（MSI）：倉庫來源、Stock、各倉庫數量、商品庫存設定。
      * 舊站資料抓完先存到 mappings/inventory_*.json；加 --cached 時直接用存檔，不打舊站 API。
+     * 各倉庫數量只抓新站現有商品（fetchSourceItems）；商品庫存設定舊站無法依商品篩選，全部抓、寫入時略過新站沒有的商品。
      */
     public function importInventory(): void
     {
@@ -471,6 +559,16 @@ class MagentoMigration
             $structure = $data['inventory_structure'];
             $sourceItems = $data['inventory_source_items'];
             $stockItems = $data['inventory_stock_items'];
+
+            // 存檔是依 SKU 抓的：新站商品有變動（例如又匯入其他分類）時存檔不完整，不能沿用
+            $info = $store->load('inventory_fetch_info');
+            if (($info['source_items'] ?? 'all') === 'by_sku'
+                && ($info['sku_hash'] ?? '') !== sha1(implode("\n", $this->inventoryProcessor->getTargetSkus()))
+            ) {
+                throw new RuntimeException(
+                    'Target products changed since cached source items were fetched; run inventory without --cached'
+                );
+            }
             echo 'Using cached inventory data (' . count($sourceItems) . ' source items, '
                 . count($stockItems) . ' stock items)' . PHP_EOL;
         } else {
@@ -487,14 +585,9 @@ class MagentoMigration
             ];
             $store->save('inventory_structure', $structure);
 
-            $sourceItems = $this->fetchPages(
-                'source_items',
-                static fn(int $page, int $size): string => '/rest/V1/inventory/source-items?'
-                    . self::query(['searchCriteria' => ['pageSize' => $size, 'currentPage' => $page]])
-                    . '&fields=' . rawurlencode('items[sku,source_code,quantity,status],total_count'),
-                static fn(array $item): string => $item['source_code'] . '|' . $item['sku']
-            );
+            [$sourceItems, $fetchInfo] = $this->fetchSourceItems($this->inventoryProcessor->getTargetSkus());
             $store->save('inventory_source_items', $sourceItems);
+            $store->save('inventory_fetch_info', $fetchInfo);
 
             $fields = 'product_id,qty,is_in_stock,min_qty,use_config_min_qty,is_qty_decimal,backorders,'
                 . 'use_config_backorders,min_sale_qty,use_config_min_sale_qty,max_sale_qty,use_config_max_sale_qty,'
@@ -502,6 +595,7 @@ class MagentoMigration
                 . 'stock_status_changed_auto,use_config_qty_increments,qty_increments,use_config_enable_qty_inc,'
                 . 'enable_qty_increments,is_decimal_divided';
             // lowStock = 數量 <= qty 的商品，qty 給極大值即全部商品（含 configurable / bundle 父商品）
+            // 舊站沒有可依商品篩選的批次 API（商品列表不含 stock_item），只能全部抓；新站沒有的商品在寫入時略過
             $stockItems = $this->fetchPages(
                 'stock_items',
                 static fn(int $page, int $size): string => '/rest/V1/stockItems/lowStock/?'
@@ -517,9 +611,294 @@ class MagentoMigration
         $this->inventoryProcessor->processStockItems($stockItems);
     }
 
+    /**
+     * 舊站各倉庫庫存數量，只抓新站現有商品的 SKU。
+     * 依 SKU 分批查（網址長度限制）；新站商品很多、依 SKU 查的次數比全部抓還多時，改為全部抓（寫入時略過新站沒有的 SKU）。
+     *
+     * @param string[] $skus 新站現有商品 SKU（已排序）
+     * @return array{0:array,1:array} [source items, 抓取方式（存檔用，--cached 時檢查）]
+     */
+    private function fetchSourceItems(array $skus): array
+    {
+        if ($skus === []) {
+            throw new RuntimeException('No products on target site; run products first');
+        }
+
+        $fields = '&fields=' . rawurlencode('items[sku,source_code,quantity,status],total_count');
+        $keyOf = static fn(array $item): string => $item['source_code'] . '|' . $item['sku'];
+        $pageSize = 500;
+
+        // 先查舊站總筆數，比較兩種方式的請求次數
+        $probe = $this->api->get('/rest/V1/inventory/source-items?'
+            . self::query(['searchCriteria' => ['pageSize' => 1, 'currentPage' => 1]]) . $fields);
+        if (!isset($probe['total_count'])) {
+            throw new RuntimeException('source_items: invalid API response');
+        }
+        $bulkRequests = (int) ceil((int) $probe['total_count'] / $pageSize);
+        $chunks = self::chunkFilterValues($skus); // SKU 放在網址，依長度分批
+
+        // SKU 含逗號時無法用 in 篩選，改為全部抓
+        $hasComma = array_filter($skus, static fn(string $sku): bool => str_contains($sku, ',')) !== [];
+
+        if ($hasComma || count($chunks) >= $bulkRequests) {
+            echo 'Source items: fetching all (' . count($skus) . " target products, {$bulkRequests} requests)\n";
+            $items = $this->fetchPages(
+                'source_items',
+                static fn(int $page, int $size): string => '/rest/V1/inventory/source-items?'
+                    . self::query(['searchCriteria' => ['pageSize' => $size, 'currentPage' => $page]]) . $fields,
+                $keyOf,
+                $pageSize
+            );
+
+            return [$items, ['source_items' => 'all', 'fetched_at' => date('c')]];
+        }
+
+        echo 'Source items: fetching by SKU (' . count($skus) . ' target products, '
+            . count($chunks) . " requests instead of {$bulkRequests})\n";
+        $items = [];
+        foreach ($chunks as $i => $chunk) {
+            usleep(300000);
+            $wanted = array_flip($chunk);
+            $chunkItems = $this->fetchPages(
+                'source_items ' . ($i + 1) . '/' . count($chunks),
+                static fn(int $page, int $size): string => '/rest/V1/inventory/source-items?'
+                    . self::query(['searchCriteria' => [
+                        'pageSize' => $size,
+                        'currentPage' => $page,
+                        'filterGroups' => [[
+                            'filters' => [[
+                                'field' => 'sku',
+                                'value' => implode(',', $chunk),
+                                'conditionType' => 'in',
+                            ]],
+                        ]],
+                    ]]) . $fields,
+                $keyOf,
+                $pageSize
+            );
+            foreach ($chunkItems as $item) {
+                // 篩選沒生效時會回傳其他商品，不能繼續
+                if (!isset($wanted[(string) $item['sku']])) {
+                    throw new RuntimeException('source_items: SKU filter not applied by old site');
+                }
+                $items[] = $item;
+            }
+        }
+
+        return [$items, [
+            'source_items' => 'by_sku',
+            'sku_hash' => sha1(implode("\n", $skus)),
+            'fetched_at' => date('c'),
+        ]];
+    }
+
+    /**
+     * 匯入範圍的分類 ID；products 單獨執行時從舊站分類列表計算
+     *
+     * @return array{subtree:int[],allowed:array<int,bool>}
+     */
+    private function getCategoryScope(): array
+    {
+        return $this->categoryScope ??= $this->resolveCategoryScope(
+            $this->fetchAllPages('/rest/V1/categories/list', 'categories', 'id')
+        );
+    }
+
+    /**
+     * 依分類 path（例如 1/2/10/123）計算：
+     *   subtree = 指定分類及所有子分類（商品依此篩選）
+     *   allowed = subtree + 往上到根的各層上層分類（會匯入的分類）
+     *
+     * @return array{subtree:int[],allowed:array<int,bool>}
+     */
+    private function resolveCategoryScope(array $categories): array
+    {
+        $scopeIds = array_map('intval', self::SCOPE_CATEGORY_IDS);
+        $subtree = [];
+        $ancestors = [];
+        $found = [];
+
+        foreach ($categories as $category) {
+            $id = (int) $category['id'];
+            $path = (string) ($category['path'] ?? '');
+            if ($path === '') {
+                throw new RuntimeException("Category {$id}: path missing from categories/list");
+            }
+            $segments = array_map('intval', explode('/', $path));
+
+            foreach ($scopeIds as $scopeId) {
+                if (!in_array($scopeId, $segments, true)) {
+                    continue;
+                }
+                $subtree[$id] = true;
+                if ($id === $scopeId) {
+                    $found[$scopeId] = true;
+                    foreach ($segments as $ancestorId) {
+                        $ancestors[$ancestorId] = true;
+                    }
+                }
+            }
+        }
+
+        $notFound = array_diff($scopeIds, array_keys($found));
+        if ($notFound !== []) {
+            throw new RuntimeException('Scope categories not found in old site: ' . implode(',', $notFound));
+        }
+
+        return $this->categoryScope = [
+            'subtree' => array_keys($subtree),
+            'allowed' => $subtree + $ancestors,
+        ];
+    }
+
+    /**
+     * 本頁商品的子商品中，還沒抓過的：configurable 用 configurable_product_links（舊商品 ID），
+     * bundle 用 bundle_product_options[].product_links[].sku。依網址長度分批查詢。
+     *
+     * @param array<int,bool>    $seenIds
+     * @param array<string,bool> $seenSkus
+     */
+    private function fetchChildProducts(array $items, array $seenIds, array $seenSkus): array
+    {
+        $ids = [];
+        $skus = [];
+        foreach ($items as $item) {
+            $ext = $item['extension_attributes'] ?? [];
+            foreach ($ext['configurable_product_links'] ?? [] as $childId) {
+                if (!isset($seenIds[(int) $childId])) {
+                    $ids[(int) $childId] = true;
+                }
+            }
+            foreach ($ext['bundle_product_options'] ?? [] as $option) {
+                foreach ($option['product_links'] ?? [] as $link) {
+                    $sku = (string) ($link['sku'] ?? '');
+                    if ($sku !== '' && !isset($seenSkus[$sku])) {
+                        $skus[$sku] = true;
+                    }
+                }
+            }
+        }
+
+        $children = [];
+        foreach (['entity_id' => array_keys($ids), 'sku' => array_keys($skus)] as $field => $values) {
+            foreach (self::chunkFilterValues($values) as $chunk) {
+                foreach ($this->fetchProductsIn($field, $chunk) as $child) {
+                    $sku = (string) ($child['sku'] ?? '');
+                    if ($sku === '') {
+                        throw new RuntimeException('Child product without SKU');
+                    }
+                    if (!isset($seenSkus[$sku])) {
+                        $children[$sku] = $child;
+                    }
+                }
+            }
+        }
+
+        return array_values($children);
+    }
+
+    /**
+     * 依欄位值（entity_id / sku）查商品，單頁取回；舊站已刪除的商品只警告
+     */
+    private function fetchProductsIn(string $field, array $values): array
+    {
+        usleep(300000);
+        echo "Fetching child products by {$field} (" . count($values) . ")...\n";
+
+        $response = $this->api->get('/rest/V1/products?' . self::query([
+            'searchCriteria' => [
+                'pageSize' => count($values),
+                'currentPage' => 1,
+                'filterGroups' => [[
+                    'filters' => [[
+                        'field' => $field,
+                        'value' => implode(',', $values),
+                        'conditionType' => 'in',
+                    ]],
+                ]],
+            ],
+        ]));
+
+        if (!isset($response['items'], $response['total_count']) || !is_array($response['items'])) {
+            throw new RuntimeException("Invalid child products API response ({$field})");
+        }
+        // 篩選沒生效時會回傳全部商品，不能繼續
+        if ((int) $response['total_count'] > count($values)) {
+            throw new RuntimeException("Child products filter by {$field} not applied by old site");
+        }
+
+        $key = $field === 'entity_id' ? 'id' : 'sku';
+        $returned = array_map('strval', array_column($response['items'], $key));
+        $missing = array_diff(array_map('strval', $values), $returned);
+        if ($missing !== []) {
+            echo "[WARN] Child products not found in old site ({$field}): " . implode(',', $missing) . PHP_EOL;
+        }
+
+        return $response['items'];
+    }
+
+    /**
+     * 移除商品掛在範圍外、且新站還沒有對應的分類的 category_links，
+     * 避免 createMissingCategories 在新站建立這些分類
+     *
+     * @param array<int,mixed> $allowed 要保留的舊分類 ID（key）
+     */
+    private function removeOutOfScopeCategoryLinks(array $item, array $allowed, int &$ignored): array
+    {
+        $links = $item['extension_attributes']['category_links'] ?? null;
+        if (!is_array($links)) {
+            return $item;
+        }
+
+        $kept = array_values(array_filter(
+            $links,
+            static fn($link): bool => isset($allowed[(int) ($link['category_id'] ?? 0)])
+        ));
+        $ignored += count($links) - count($kept);
+        $item['extension_attributes']['category_links'] = $kept;
+
+        return $item;
+    }
+
+    /**
+     * 組 query string；[ ] , 不編碼（舊站可正常解析），網址較短。
+     * 舊站網址過長會回 403：實測 1690 字元可以、2382 字元被擋，所以篩選值另外依 MAX_FILTER_VALUE_LENGTH 分批。
+     */
     private static function query(array $params): string
     {
-        return http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        return str_replace(
+            ['%5B', '%5D', '%2C'],
+            ['[', ']', ','],
+            http_build_query($params, '', '&', PHP_QUERY_RFC3986)
+        );
+    }
+
+    /**
+     * 篩選值（SKU、ID）依總長度分批，每批用逗號連接後不超過 MAX_FILTER_VALUE_LENGTH
+     *
+     * @return array<int,array<int,string|int>>
+     */
+    private static function chunkFilterValues(array $values): array
+    {
+        $chunks = [];
+        $chunk = [];
+        $length = 0;
+        foreach ($values as $value) {
+            $add = strlen((string) $value) + ($chunk === [] ? 0 : 1);
+            if ($chunk !== [] && $length + $add > self::MAX_FILTER_VALUE_LENGTH) {
+                $chunks[] = $chunk;
+                $chunk = [];
+                $add = strlen((string) $value);
+                $length = 0;
+            }
+            $chunk[] = $value;
+            $length += $add;
+        }
+        if ($chunk !== []) {
+            $chunks[] = $chunk;
+        }
+
+        return $chunks;
     }
 
     /**

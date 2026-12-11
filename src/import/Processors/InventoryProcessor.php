@@ -80,6 +80,22 @@ class InventoryProcessor
         $this->dryRun = $dryRun;
     }
 
+    /**
+     * 新站現有商品的 SKU（排序後），抓舊站庫存時只抓這些商品
+     *
+     * @return string[]
+     */
+    public function getTargetSkus(): array
+    {
+        $db = $this->resource->getConnection();
+        $skus = array_map('strval', $db->fetchCol(
+            $db->select()->from($this->resource->getTableName('catalog_product_entity'), ['sku'])
+        ));
+        sort($skus, SORT_STRING);
+
+        return $skus;
+    }
+
     // ------------------------------------------------------------------
     // 1. 結構
     // ------------------------------------------------------------------
