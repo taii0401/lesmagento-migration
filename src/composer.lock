@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "70c0fc4bde2b972b155a180b7f2df434",
+    "content-hash": "4c39874e95a6241fbf34cb94103b10ab",
     "packages": [
         {
             "name": "2tvenom/cborencode",
@@ -22416,6 +22416,141 @@
             ],
             "time": "2025-12-01T13:58:26+00:00",
             "published-time": "2026-01-12T10:01:26+00:00"
+        },
+        {
+            "name": "stripe/module-payments",
+            "version": "4.8.3",
+            "dist": {
+                "type": "zip",
+                "url": "https://repo.magento.com/archives/stripe/module-payments/stripe-module-payments-4.8.3.0.zip",
+                "shasum": "fd6496ec2f1bb10cd3798b75252c708651a6874c"
+            },
+            "require": {
+                "php": ">=7.4",
+                "stripe/stripe-php": "~20.3.0"
+            },
+            "type": "magento2-module",
+            "autoload": {
+                "files": [
+                    "registration.php"
+                ],
+                "psr-4": {
+                    "StripeIntegration\\Payments\\": ""
+                }
+            },
+            "license": [
+                "https://stripe.com/magento/legal"
+            ],
+            "description": "Shared component for accepting online payments in Magento 2 using the Stripe payment gateway.",
+            "published-time": "2026-12-10T06:05:24-06:00"
+        },
+        {
+            "name": "stripe/module-tax",
+            "version": "1.2.5",
+            "dist": {
+                "type": "zip",
+                "url": "https://repo.magento.com/archives/stripe/module-tax/stripe-module-tax-1.2.5.0.zip",
+                "shasum": "191bf81306c03ae433cf4d06c06df342c42f1d81"
+            },
+            "require": {
+                "php": ">=7.4"
+            },
+            "type": "magento2-module",
+            "autoload": {
+                "files": [
+                    "registration.php"
+                ],
+                "psr-4": {
+                    "StripeIntegration\\Tax\\": ""
+                }
+            },
+            "license": [
+                "https://stripe.com/magento/legal"
+            ],
+            "description": "Stripe Tax for Adobe Commerce and Magento Open Source.",
+            "published-time": "2026-10-08T07:26:41-05:00"
+        },
+        {
+            "name": "stripe/stripe-payments",
+            "version": "4.8.0",
+            "dist": {
+                "type": "zip",
+                "url": "https://repo.magento.com/archives/stripe/stripe-payments/stripe-stripe-payments-4.8.0.0.zip",
+                "shasum": "58a6b39066b5f387e9587cf8e258baddd367b55c"
+            },
+            "require": {
+                "stripe/module-payments": "~4.8.0",
+                "stripe/module-tax": "~1.2.0"
+            },
+            "type": "metapackage",
+            "license": [
+                "https://stripe.com/legal/magento"
+            ],
+            "description": "Accept online payments in Magento 2 using the Stripe payment gateway.",
+            "published-time": "2026-10-28T10:56:40-05:00"
+        },
+        {
+            "name": "stripe/stripe-php",
+            "version": "v20.3.2",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/stripe/stripe-php.git",
+                "reference": "e03f6cb42c3e420093b28169d5f422788782ed77"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/stripe/stripe-php/zipball/e03f6cb42c3e420093b28169d5f422788782ed77",
+                "reference": "e03f6cb42c3e420093b28169d5f422788782ed77",
+                "shasum": ""
+            },
+            "require": {
+                "ext-curl": "*",
+                "ext-json": "*",
+                "ext-mbstring": "*",
+                "php": ">=7.2.0"
+            },
+            "require-dev": {
+                "friendsofphp/php-cs-fixer": "3.94.0",
+                "phpstan/phpstan": "^1.2",
+                "phpunit/phpunit": "^8.0 || ^9.0"
+            },
+            "type": "library",
+            "extra": {
+                "branch-alias": {
+                    "dev-master": "2.0-dev"
+                }
+            },
+            "autoload": {
+                "files": [
+                    "lib/version_check.php"
+                ],
+                "psr-4": {
+                    "Stripe\\": "lib/"
+                }
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "authors": [
+                {
+                    "name": "Stripe and contributors",
+                    "homepage": "https://github.com/stripe/stripe-php/contributors"
+                }
+            ],
+            "description": "Stripe PHP Library",
+            "homepage": "https://stripe.com/",
+            "keywords": [
+                "api",
+                "payment processing",
+                "stripe"
+            ],
+            "support": {
+                "issues": "https://github.com/stripe/stripe-php/issues",
+                "source": "https://github.com/stripe/stripe-php/tree/v20.3.2"
+            },
+            "time": "2026-10-27T19:47:06+00:00",
+            "published-time": "2026-10-27T21:10:28+00:00"
         },
         {
             "name": "symfony/config",

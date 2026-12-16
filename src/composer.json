@@ -21,7 +21,8 @@
         "magento/composer-dependency-version-audit-plugin": "~0.1",
         "magento/composer-root-update-plugin": "^2.0.4",
         "magento/product-community-edition": "2.4.8-p5",
-        "mageplaza/magento-2-chinese-taiwan-language-pack": "dev-master"
+        "mageplaza/magento-2-chinese-taiwan-language-pack": "dev-master",
+        "stripe/stripe-payments": "4.8.0"
     },
     "autoload": {
         "exclude-from-classmap": [
